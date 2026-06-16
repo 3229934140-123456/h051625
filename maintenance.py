@@ -608,3 +608,170 @@ class Exporter:
                 return f"{n:.1f}{unit}"
             n /= 1024
         return f"{n:.1f}PB"
+
+
+class DiffExporter:
+    def __init__(self, storage: SnapshotStorage):
+        self.storage = storage
+
+    def export_diff(
+        self,
+        snapshot_a_id: str,
+        snapshot_b_id: str,
+        fmt: str = "json",
+    ) -> str:
+        from restore import RestoreEngine
+        engine = RestoreEngine(self.storage)
+        diffs = engine.diff_snapshots(snapshot_a_id, snapshot_b_id)
+        snap_a = self.storage.find_snapshot(snapshot_a_id)
+        snap_b = self.storage.find_snapshot(snapshot_b_id)
+        if not snap_a or not snap_b:
+            raise ValueError("Snapshot not found")
+
+        if fmt == "json":
+            return self._export_diff_json(snap_a, snap_b, diffs)
+        elif fmt == "text":
+            return self._export_diff_text(snap_a, snap_b, diffs)
+        elif fmt == "csv":
+            return self._export_diff_csv(snap_a, snap_b, diffs)
+        else:
+            raise ValueError(f"Unsupported format: {fmt}")
+
+    def _summarize_diffs(self, diffs: List[dict]) -> dict:
+        added = 0
+        modified = 0
+        deleted = 0
+        added_bytes = 0
+        modified_old_bytes = 0
+        modified_new_bytes = 0
+        deleted_bytes = 0
+        for d in diffs:
+            if d["change"] == "added_in_b":
+                added += 1
+                if d["b"] and not d["b"].get("is_dir"):
+                    added_bytes += d["b"].get("size", 0)
+            elif d["change"] == "deleted_in_b":
+                deleted += 1
+                if d["a"] and not d["a"].get("is_dir"):
+                    deleted_bytes += d["a"].get("size", 0)
+            elif d["change"] == "modified":
+                modified += 1
+                if d["a"] and not d["a"].get("is_dir"):
+                    modified_old_bytes += d["a"].get("size", 0)
+                if d["b"] and not d["b"].get("is_dir"):
+                    modified_new_bytes += d["b"].get("size", 0)
+        return {
+            "added": added,
+            "modified": modified,
+            "deleted": deleted,
+            "added_bytes": added_bytes,
+            "modified_old_bytes": modified_old_bytes,
+            "modified_new_bytes": modified_new_bytes,
+            "deleted_bytes": deleted_bytes,
+            "total_changed_bytes": added_bytes + abs(modified_new_bytes - modified_old_bytes) + deleted_bytes,
+        }
+
+    def _export_diff_json(self, snap_a, snap_b, diffs: List[dict]) -> str:
+        import time
+        summary = self._summarize_diffs(diffs)
+        data = {
+            "snapshot_a": {
+                "snapshot_id": snap_a.snapshot_id,
+                "timestamp": snap_a.timestamp,
+                "timestamp_human": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(snap_a.timestamp)),
+                "message": snap_a.message,
+            },
+            "snapshot_b": {
+                "snapshot_id": snap_b.snapshot_id,
+                "timestamp": snap_b.timestamp,
+                "timestamp_human": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(snap_b.timestamp)),
+                "message": snap_b.message,
+            },
+            "summary": summary,
+            "changes": [],
+        }
+        for d in diffs:
+            entry = {
+                "path": d["path"],
+                "change": d["change"],
+            }
+            if d.get("a"):
+                entry["old"] = {
+                    "type": "dir" if d["a"].get("is_dir") else "file",
+                    "size": d["a"].get("size", 0),
+                    "sha256": d["a"].get("sha256", ""),
+                }
+            if d.get("b"):
+                entry["new"] = {
+                    "type": "dir" if d["b"].get("is_dir") else "file",
+                    "size": d["b"].get("size", 0),
+                    "sha256": d["b"].get("sha256", ""),
+                }
+            data["changes"].append(entry)
+        return json.dumps(data, indent=2, ensure_ascii=False)
+
+    def _export_diff_text(self, snap_a, snap_b, diffs: List[dict]) -> str:
+        import time
+        summary = self._summarize_diffs(diffs)
+        lines = []
+        lines.append("=" * 70)
+        lines.append("SNAPSHOT DIFF REPORT")
+        lines.append("=" * 70)
+        lines.append(f"Snapshot A: {snap_a.snapshot_id}  ({time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(snap_a.timestamp))})")
+        lines.append(f"  Message:    {snap_a.message}")
+        lines.append(f"Snapshot B: {snap_b.snapshot_id}  ({time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(snap_b.timestamp))})")
+        lines.append(f"  Message:    {snap_b.message}")
+        lines.append("")
+        lines.append(f"Summary: +{summary['added']} added  ~{summary['modified']} modified  -{summary['deleted']} deleted")
+        lines.append(f"  Added bytes:    {self._human_size(summary['added_bytes'])}")
+        lines.append(f"  Modified (old): {self._human_size(summary['modified_old_bytes'])} -> {self._human_size(summary['modified_new_bytes'])}")
+        lines.append(f"  Deleted bytes:  {self._human_size(summary['deleted_bytes'])}")
+        lines.append(f"  Net change:     {self._human_size(summary['total_changed_bytes'])}")
+        lines.append("")
+        lines.append("-" * 70)
+        lines.append(f"  {'Change':<12} {'Size':>14} {'Path'}")
+        lines.append(f"  {'------------':<12} {'--------------':>14} {'----'}")
+        for d in sorted(diffs, key=lambda x: x["path"]):
+            mark = {"added_in_b": "+", "deleted_in_b": "-", "modified": "~"}.get(d["change"], "?")
+            label = {"added_in_b": "ADDED", "deleted_in_b": "DELETED", "modified": "MODIFIED"}.get(d["change"], d["change"])
+            size_str = ""
+            if d["change"] == "added_in_b" and d["b"]:
+                sz = d["b"].get("size", 0) if not d["b"].get("is_dir") else 0
+                size_str = f"+{self._human_size(sz)}" if sz else "DIR"
+            elif d["change"] == "deleted_in_b" and d["a"]:
+                sz = d["a"].get("size", 0) if not d["a"].get("is_dir") else 0
+                size_str = f"-{self._human_size(sz)}" if sz else "DIR"
+            elif d["change"] == "modified":
+                sa = d["a"].get("size", 0) if d["a"] and not d["a"].get("is_dir") else 0
+                sb = d["b"].get("size", 0) if d["b"] and not d["b"].get("is_dir") else 0
+                delta = sb - sa
+                sign = "+" if delta >= 0 else ""
+                size_str = f"{sign}{self._human_size(delta)}" if sa or sb else "DIR"
+            lines.append(f"  {label:<12} {size_str:>14} {mark} {d['path']}")
+        return "\n".join(lines)
+
+    def _export_diff_csv(self, snap_a, snap_b, diffs: List[dict]) -> str:
+        import time
+        import csv
+        import io
+        out = io.StringIO()
+        writer = csv.writer(out)
+        writer.writerow(["# Diff report"])
+        writer.writerow(["# Snapshot A", snap_a.snapshot_id, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(snap_a.timestamp)), snap_a.message])
+        writer.writerow(["# Snapshot B", snap_b.snapshot_id, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(snap_b.timestamp)), snap_b.message])
+        writer.writerow([])
+        writer.writerow(["path", "change_type", "old_size", "new_size", "old_sha256", "new_sha256"])
+        for d in sorted(diffs, key=lambda x: x["path"]):
+            old_size = d["a"]["size"] if d["a"] and not d["a"].get("is_dir") else ""
+            new_size = d["b"]["size"] if d["b"] and not d["b"].get("is_dir") else ""
+            old_sha = d["a"]["sha256"] if d["a"] else ""
+            new_sha = d["b"]["sha256"] if d["b"] else ""
+            writer.writerow([d["path"], d["change"], old_size, new_size, old_sha, new_sha])
+        return out.getvalue()
+
+    def _human_size(self, n: int) -> str:
+        for unit in ["B", "KB", "MB", "GB", "TB"]:
+            if n < 1024:
+                return f"{n:.1f}{unit}"
+            n /= 1024
+        return f"{n:.1f}PB"

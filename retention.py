@@ -146,6 +146,49 @@ class RetentionManager:
                     freed += entry.size
         return (count, freed)
 
+    def _estimate_total_orphans(
+        self, delete_ids: Set[str], keep_ids: Set[str]
+    ) -> Tuple[int, int, Dict[str, Tuple[int, int]]]:
+        keep_hashes: Set[str] = set()
+        for sid in keep_ids:
+            snap = self.storage.load_snapshot(sid)
+            if snap:
+                for entry in snap.files.values():
+                    if not entry.is_dir:
+                        keep_hashes.add(entry.sha256)
+
+        delete_hashes_total: Set[str] = set()
+        per_snapshot: Dict[str, Tuple[int, int]] = {}
+
+        for sid in delete_ids:
+            snap = self.storage.load_snapshot(sid)
+            if not snap:
+                per_snapshot[sid] = (0, 0)
+                continue
+            snap_orphan_hashes: Set[str] = set()
+            for entry in snap.files.values():
+                if not entry.is_dir and entry.sha256 not in keep_hashes:
+                    snap_orphan_hashes.add(entry.sha256)
+                    delete_hashes_total.add(entry.sha256)
+            snap_count = 0
+            snap_bytes = 0
+            for sha in snap_orphan_hashes:
+                info = self.storage.get_blob_info(sha)
+                snap_count += 1
+                if info:
+                    snap_bytes += info.size
+                else:
+                    snap_bytes += 0
+            per_snapshot[sid] = (snap_count, snap_bytes)
+
+        total_count = len(delete_hashes_total)
+        total_bytes = 0
+        for sha in delete_hashes_total:
+            info = self.storage.get_blob_info(sha)
+            if info:
+                total_bytes += info.size
+        return (total_count, total_bytes, per_snapshot)
+
     def format_summary(
         self,
         policy: RetentionPolicy,
@@ -160,15 +203,7 @@ class RetentionManager:
         lines.append(f"  Will keep:          {len(keep)}")
         lines.append(f"  Will delete:        {len(delete)}")
 
-        total_blobs = 0
-        total_bytes = 0
-        delete_order = sorted(
-            delete, key=lambda sid: snap_by_id[sid].timestamp
-        )
-        for sid in delete_order:
-            blobs, bts = self._estimate_orphan_blobs(sid, keep)
-            total_blobs += blobs
-            total_bytes += bts
+        total_blobs, total_bytes, per_snap = self._estimate_total_orphans(delete, keep)
         lines.append(f"  Expected blobs freed:  {total_blobs}")
         lines.append(f"  Expected space freed:  {self._human_size(total_bytes)}")
 
@@ -184,13 +219,16 @@ class RetentionManager:
         if delete:
             lines.append("")
             lines.append("Snapshots to DELETE:")
+            delete_order = sorted(
+                delete, key=lambda sid: snap_by_id[sid].timestamp
+            )
             for sid in delete_order:
                 s = snap_by_id[sid]
                 ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(s.timestamp))
-                blobs, bts = self._estimate_orphan_blobs(sid, keep)
+                blobs, bts = per_snap.get(sid, (0, 0))
                 lines.append(
                     f"  [DEL]   {sid[:10]}  {ts}  ({len(s.files)} files)  "
-                    f"frees ~{blobs} blobs / {self._human_size(bts)}  {s.message}"
+                    f"unique ~{blobs} blobs / {self._human_size(bts)}  {s.message}"
                 )
         return "\n".join(lines)
 
@@ -220,9 +258,15 @@ class RetentionManager:
             "kept_snapshots": sorted(keep),
             "blobs_removed": 0,
             "bytes_freed": 0,
+            "expected_blobs_freed": 0,
+            "expected_bytes_freed": 0,
             "dry_run": dry_run,
             "summary": summary,
         }
+
+        total_exp_blobs, total_exp_bytes, per_snap_exp = self._estimate_total_orphans(delete, keep)
+        result["expected_blobs_freed"] = total_exp_blobs
+        result["expected_bytes_freed"] = total_exp_bytes
 
         snap_by_id = {s.snapshot_id: s for s in snapshots}
         delete_order = sorted(
@@ -245,7 +289,7 @@ class RetentionManager:
                 result["blobs_removed"] += blobs
                 result["bytes_freed"] += bytes_freed
             else:
-                blobs, bts = self._estimate_orphan_blobs(sid, keep)
+                blobs, bts = per_snap_exp.get(sid, (0, 0))
                 info["would_remove_blobs"] = blobs
                 info["would_free_bytes"] = bts
             result["deleted_snapshots"].append(info)

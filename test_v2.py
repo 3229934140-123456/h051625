@@ -13,7 +13,7 @@ from scanner import FileScanner, ScanStrategy
 from incremental import IncrementalCalculator
 from restore import RestoreEngine
 from retention import RetentionManager, RetentionPolicy
-from maintenance import RepositoryMaintainer, Exporter
+from maintenance import RepositoryMaintainer, Exporter, DiffExporter
 
 
 def sha256_file(path):
@@ -320,9 +320,139 @@ def main():
     assert r.returncode == 0
     print(f"  ✓ CLI smoke tests pass for verify, repair, export, backup --strategy, prune\n")
 
+    # ========== Phase 7: Default strategy is STRICT, catches same-size/mtime substitution ==========
+    print("=== Phase 7: Default backup strategy = STRICT catches same-size/mtime substitution ===")
+    print(f"  ScanStrategy.default() = {ScanStrategy.default().value}")
+    assert ScanStrategy.default() == ScanStrategy.STRICT, "Default strategy must be STRICT"
+
+    # Prepare a fresh backup on same source with default strategy
+    snap_default1, _ = do_backup(storage, "default_strategy_snap1", strategy=ScanStrategy.default())
+    # Overwrite file preserving meta
+    overwrite_preserve_meta(os.path.join(source, "same.txt"), "X" * 1000)
+    # Backup using default strategy
+    snap_default2, changes_default = do_backup(storage, "default_strategy_snap2", strategy=ScanStrategy.default())
+    has_mod = any(c.path == "same.txt" and c.change_type.value == "modified" for c in changes_default)
+    print(f"  Default strategy detected same.txt modification: {has_mod}")
+    assert has_mod, "Default STRICT strategy must detect same-size/mtime content change"
+
+    # Restore and verify content is the new one
+    rd = os.path.join(restore_dir, "default_strict_verify")
+    engine = RestoreEngine(storage)
+    engine.restore(snap_default2.snapshot_id, rd, overwrite=True)
+    with open(os.path.join(rd, "same.txt"), "r", encoding="utf-8") as f:
+        restored = f.read()
+    assert restored == "X" * 1000, "Restored content must be the new content after default strategy backup"
+    print(f"  ✓ Default=STRICT detects substitution and restores correct new content\n")
+
+    # ========== Phase 8: Prune expected space matches actual (dedup shared blobs) ==========
+    print("=== Phase 8: Prune expected space matches actual (shared blobs not double-counted) ===")
+    # Create many snapshots sharing same content: snap_a, snap_b, snap_c all share same.txt
+    shared_content = "SHARED_CONTENT_" + "Z" * 500
+    write_file(os.path.join(source, "shared.txt"), shared_content)
+    snap_p1, _ = do_backup(storage, "prune_shared_1", strategy=ScanStrategy.STRICT)
+    # Tiny change to force new snapshot but shared.txt stays
+    write_file(os.path.join(source, "tiny1.txt"), "a")
+    snap_p2, _ = do_backup(storage, "prune_shared_2", strategy=ScanStrategy.STRICT)
+    write_file(os.path.join(source, "tiny2.txt"), "b")
+    snap_p3, _ = do_backup(storage, "prune_shared_3", strategy=ScanStrategy.STRICT)
+    write_file(os.path.join(source, "tiny3.txt"), "c")
+    snap_p4, _ = do_backup(storage, "prune_shared_4", strategy=ScanStrategy.STRICT)
+
+    # Prune: keep only last 1 (snap_p4), delete snap_p1/p2/p3 all sharing shared.txt blob
+    rm = RetentionManager(storage)
+    policy = RetentionPolicy(keep_last_n=1)
+    result = rm.apply_retention(policy, dry_run=True)
+    expected_bytes = result["expected_bytes_freed"]
+    print(f"  Dry-run: expected_bytes_freed = {expected_bytes} ({result['expected_blobs_freed']} blobs)")
+    print(f"  Sum-of-per-snapshot would be higher due to shared.txt in 3 snapshots, but we dedup it.")
+
+    # Now actually apply
+    result_real = rm.apply_retention(policy, dry_run=False)
+    actual_bytes = result_real["bytes_freed"]
+    print(f"  Real prune: bytes_freed = {actual_bytes} (blobs={result_real['blobs_removed']})")
+    # Expected should match actual exactly because _estimate_total_orphans uses global dedup
+    assert expected_bytes == actual_bytes, f"Expected {expected_bytes} but got {actual_bytes}"
+    print(f"  ✓ Expected == Actual bytes freed: {actual_bytes} bytes")
+
+    # Ensure kept snapshot still restores correctly
+    rd2 = os.path.join(restore_dir, "prune_kept_verify")
+    engine.restore(snap_p4.snapshot_id, rd2, overwrite=True)
+    with open(os.path.join(rd2, "shared.txt"), "r", encoding="utf-8") as f:
+        assert f.read() == shared_content
+    print(f"  ✓ Kept snapshot still fully restores after prune\n")
+
+    # ========== Phase 9: Verify/repair handles CAS dedup (two files same content) ==========
+    print("=== Phase 9: Verify/repair handles CAS dedup (identical content two paths) ===")
+    # Create two files with identical content in source
+    dup_content = "DEDUPLICATED_CONTENT_" + "Y" * 200
+    write_file(os.path.join(source, "dup_a.txt"), dup_content)
+    write_file(os.path.join(source, "dup_b.txt"), dup_content)
+    snap_dup, _ = do_backup(storage, "dedup_snapshot", strategy=ScanStrategy.STRICT)
+    # Verify they stored as same blob
+    entry_a = snap_dup.files["dup_a.txt"]
+    entry_b = snap_dup.files["dup_b.txt"]
+    assert entry_a.sha256 == entry_b.sha256, "Two files with same content must share same sha256"
+    print(f"  dup_a.txt and dup_b.txt share same blob: {entry_a.sha256[:12]}...")
+
+    # Verify should NOT report anomalies for deduped blobs
+    maintainer = RepositoryMaintainer(storage)
+    report_before = maintainer.verify(deep=False)
+    print(f"  Verify before delete: ok={report_before['ok']} issues={len(report_before['issues'])} refcount_mismatches={report_before['checks'].get('refcount', {}).get('mismatches', 0)}")
+    assert report_before["checks"].get("refcount", {}).get("mismatches", 0) == 0
+
+    # Delete that snapshot, verify delete works with dedup (two files -> one blob decrement)
+    storage.delete_snapshot(snap_dup.snapshot_id)
+    report_after_del = maintainer.verify(deep=False)
+    print(f"  Verify after dedup snapshot delete: ok={report_after_del['ok']} mismatches={report_after_del['checks'].get('refcount', {}).get('mismatches', 0)}")
+    assert report_after_del["checks"].get("refcount", {}).get("mismatches", 0) == 0
+
+    # Restore an earlier snapshot, then verify again still healthy
+    rd3 = os.path.join(restore_dir, "dedup_restore")
+    engine.restore(snap_p4.snapshot_id, rd3, overwrite=True)
+    report_final = maintainer.verify(deep=True)
+    print(f"  Final deep verify: ok={report_final['ok']} issues={len(report_final['issues'])}")
+    assert report_final["ok"]
+    print(f"  ✓ CAS dedup does not cause verify false positives; after delete/restore repo still healthy\n")
+
+    # ========== Phase 10: Diff export (JSON/text/CSV) ==========
+    print("=== Phase 10: Diff export (JSON/text/CSV) ===")
+    # Create two snapshots with known diffs
+    write_file(os.path.join(source, "diff_a.txt"), "initial")
+    snap_diff_a, _ = do_backup(storage, "diff_base", strategy=ScanStrategy.STRICT)
+    write_file(os.path.join(source, "diff_b.txt"), "added")
+    write_file(os.path.join(source, "diff_a.txt"), "modified_content")
+    os.remove(os.path.join(source, "dup_a.txt")) if os.path.exists(os.path.join(source, "dup_a.txt")) else None
+    snap_diff_b, _ = do_backup(storage, "diff_target", strategy=ScanStrategy.STRICT)
+
+    diff_exp = DiffExporter(storage)
+    diff_json = diff_exp.export_diff(snap_diff_a.snapshot_id, snap_diff_b.snapshot_id, fmt="json")
+    diff_text = diff_exp.export_diff(snap_diff_a.snapshot_id, snap_diff_b.snapshot_id, fmt="text")
+    diff_csv = diff_exp.export_diff(snap_diff_a.snapshot_id, snap_diff_b.snapshot_id, fmt="csv")
+
+    parsed = json.loads(diff_json)
+    print(f"  JSON: summary = +{parsed['summary']['added']} ~{parsed['summary']['modified']} -{parsed['summary']['deleted']}")
+    assert parsed["summary"]["added"] >= 1  # diff_b.txt
+    assert parsed["summary"]["modified"] >= 1  # diff_a.txt
+    assert "diff_b.txt" in diff_text and "ADDED" in diff_text
+    assert "diff_a.txt" in diff_text and "MODIFIED" in diff_text
+    assert "SNAPSHOT DIFF REPORT" in diff_text
+    assert "Diff report" in diff_csv
+
+    out_diff = os.path.join(export_dir, "diff_report.txt")
+    with open(out_diff, "w", encoding="utf-8") as f:
+        f.write(diff_text)
+    print(f"  TEXT diff export -> {out_diff} ({len(diff_text)} chars)")
+    print(f"  JSON diff export ({len(diff_json)} chars); CSV ({len(diff_csv)} chars)")
+
+    # CLI diff-export
+    r = run_cli("diff-export", snap_diff_a.snapshot_id, snap_diff_b.snapshot_id, "-f", "json", "-o", os.path.join(export_dir, "cli_diff.json"))
+    print(f"  CLI `diff-export` exit={r.returncode}")
+    assert r.returncode == 0
+    print(f"  ✓ Diff export works in JSON/text/CSV via API and CLI\n")
+
     # ========== Summary ==========
     print("=" * 60)
-    print("ALL 6 V2 PHASES PASSED ✓")
+    print("ALL 10 V2 PHASES PASSED ✓")
     print(f"Work dir: {tmp}")
     print("=" * 60)
     return 0

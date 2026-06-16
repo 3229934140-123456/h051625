@@ -146,8 +146,9 @@ class SnapshotStorage:
     def store_blob(self, src_file: str, sha256: str, snapshot_id: str, size: int) -> bool:
         if sha256 in self._blob_index:
             info = self._blob_index[sha256]
-            info.ref_count += 1
-            info.snapshots.add(snapshot_id)
+            if snapshot_id not in info.snapshots:
+                info.ref_count += 1
+                info.snapshots.add(snapshot_id)
             return False
 
         blob_path = self._blob_path(sha256)
@@ -351,12 +352,14 @@ class SnapshotStorage:
                 if not entry.is_dir:
                     other_hashes.add(entry.sha256)
 
+        unique_shas_in_snap: Set[str] = set()
+        for entry in snap.files.values():
+            if not entry.is_dir:
+                unique_shas_in_snap.add(entry.sha256)
+
         orphan_blobs: List[str] = []
         freed_bytes = 0
-        for entry in snap.files.values():
-            if entry.is_dir:
-                continue
-            sha = entry.sha256
+        for sha in unique_shas_in_snap:
             if sha not in self._blob_index:
                 continue
             info = self._blob_index[sha]

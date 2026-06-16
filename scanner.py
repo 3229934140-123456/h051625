@@ -17,7 +17,7 @@ class ScanStrategy(str, Enum):
 
     @classmethod
     def default(cls) -> "ScanStrategy":
-        return cls.AUTO
+        return cls.STRICT
 
 
 class FileScanner:
@@ -27,7 +27,7 @@ class FileScanner:
         exclude_patterns: Optional[List[str]] = None,
         chunk_size: int = 1024 * 1024 * 4,
         progress_callback: Optional[Callable[[int, int, str], None]] = None,
-        strategy: ScanStrategy = ScanStrategy.AUTO,
+        strategy: ScanStrategy = ScanStrategy.STRICT,
     ):
         self.source_path = os.path.abspath(source_path)
         self.exclude_patterns = exclude_patterns or []

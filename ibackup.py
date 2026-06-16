@@ -12,7 +12,7 @@ from incremental import IncrementalCalculator
 from storage import SnapshotStorage
 from restore import RestoreEngine
 from retention import RetentionManager
-from maintenance import RepositoryMaintainer, Exporter
+from maintenance import RepositoryMaintainer, Exporter, DiffExporter
 
 logger = logging.getLogger(__name__)
 
@@ -506,6 +506,36 @@ def cmd_export(args):
     return 0
 
 
+def cmd_diff_export(args):
+    try:
+        storage = SnapshotStorage.open_repo(args.repo)
+    except Exception as e:
+        print(f"Error opening repo: {e}")
+        return 1
+
+    exporter = DiffExporter(storage)
+    try:
+        content = exporter.export_diff(
+            args.a,
+            args.b,
+            fmt=args.format,
+        )
+    except ValueError as e:
+        print(f"Error: {e}")
+        return 1
+
+    if args.output:
+        out_path = os.path.abspath(args.output)
+        os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write(content)
+        print(f"Exported diff ({args.format.upper()}) to: {out_path}")
+        print(f"  Size: {human_size(len(content))}")
+    else:
+        print(content)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ibackup",
@@ -598,6 +628,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--no-changes", action="store_true", help="Omit change list")
     p_export.add_argument("--no-files", action="store_true", help="Omit full file listing")
     p_export.set_defaults(func=cmd_export)
+
+    p_diff_export = sub.add_parser("diff-export", help="Export diff between two snapshots as JSON/text/CSV")
+    p_diff_export.add_argument("a", help="Snapshot A (earlier)")
+    p_diff_export.add_argument("b", help="Snapshot B (later)")
+    p_diff_export.add_argument("-f", "--format", choices=["json", "text", "csv"], default="text",
+                               help="Output format (default: text)")
+    p_diff_export.add_argument("-o", "--output", default=None, help="Output file (default: stdout)")
+    p_diff_export.set_defaults(func=cmd_diff_export)
 
     return parser
 
