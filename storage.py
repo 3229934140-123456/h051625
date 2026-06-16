@@ -118,6 +118,10 @@ class SnapshotStorage:
             json.dump(data, f, indent=2, ensure_ascii=False)
         os.replace(tmp, path)
 
+    def reload_indexes(self):
+        self._load_snapshot_index()
+        self._load_blob_index()
+
     def _load_snapshot_index(self):
         path = os.path.join(self.repo_path, self.INDEX_FILE)
         if os.path.exists(path):
